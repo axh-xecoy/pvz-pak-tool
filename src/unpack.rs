@@ -1,8 +1,13 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use crate::pak::{parse_pak_info, show_pak_info_simple};
-use crate::utils::{ensure_directory_exists, is_directory_empty, crypt_data};
+use crate::utils::{is_directory_empty, crypt_data};
 
 /// 解包PAK文件到指定目录
 pub fn unpack_pak(input_path: &Path, output_dir: &Path) -> io::Result<()> {
@@ -52,37 +57,173 @@ pub fn unpack_pak(input_path: &Path, output_dir: &Path) -> io::Result<()> {
     show_pak_info_simple(&data, encrypted, &pak_info.file_info_library);
     println!();
     
-    // 提取文件
-    let mut file_offset = header_size;
-    for (index, file_info) in pak_info.file_info_library.iter().enumerate() {
-        if index % 100 == 0 {
-            println!("正在解包: {}/{}", index + 1, pak_info.file_info_library.len());
+    let total_files = pak_info.file_info_library.len();
+    let jobs = normalize_jobs();
+    
+    precreate_directories(output_dir, &pak_info.file_info_library)?;
+    
+    let data = Arc::new(data);
+    let mut tasks = build_tasks(output_dir, &pak_info.file_info_library, header_size, data.len())?;
+    tasks.sort_by(|a, b| b.size.cmp(&a.size));
+    let tasks = Arc::new(tasks);
+    if tasks.is_empty() {
+        println!("正在解包: 100%");
+        println!("解包完成！提取了 {} 个文件", pak_info.file_info_library.len());
+        return Ok(());
+    }
+    
+    let completed = Arc::new(AtomicUsize::new(0));
+    let errored = Arc::new(AtomicBool::new(false));
+    
+    let completed_for_progress = Arc::clone(&completed);
+    let errored_for_progress = Arc::clone(&errored);
+    let progress_handle = thread::spawn(move || {
+        let mut last_percent = usize::MAX;
+        loop {
+            if errored_for_progress.load(Ordering::Relaxed) {
+                break;
+            }
+            
+            let done = completed_for_progress.load(Ordering::Relaxed);
+            let percent = if total_files == 0 { 100 } else { (done.saturating_mul(100)) / total_files };
+            
+            if percent != last_percent {
+                print!("\r正在解包: {}%", percent);
+                let _ = io::stdout().flush();
+                last_percent = percent;
+                if percent >= 100 {
+                    break;
+                }
+            }
+            
+            thread::sleep(Duration::from_millis(50));
         }
+        println!();
+    });
+    
+    let effective_jobs = jobs.min(tasks.len()).max(1);
+    let next_index = Arc::new(AtomicUsize::new(0));
+    
+    let mut handles = Vec::with_capacity(effective_jobs);
+    for _ in 0..effective_jobs {
+        let data = Arc::clone(&data);
+        let tasks = Arc::clone(&tasks);
+        let completed = Arc::clone(&completed);
+        let errored = Arc::clone(&errored);
+        let next_index = Arc::clone(&next_index);
         
-        // 检查数据边界
-        if file_offset + file_info.z_size as usize > data.len() {
+        let handle = thread::spawn(move || -> io::Result<()> {
+            loop {
+                if errored.load(Ordering::Relaxed) {
+                    break;
+                }
+                
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                if idx >= tasks.len() {
+                    break;
+                }
+                
+                let task = &tasks[idx];
+                let output_file = File::create(&task.path)?;
+                let mut writer = BufWriter::with_capacity(1024 * 1024, output_file);
+                writer.write_all(&data[task.offset..task.offset + task.size])?;
+                completed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        handles.push(handle);
+    }
+    
+    let mut first_error: Option<io::Error> = None;
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                errored.store(true, Ordering::Relaxed);
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            Err(_) => {
+                errored.store(true, Ordering::Relaxed);
+                if first_error.is_none() {
+                    first_error = Some(io::Error::new(io::ErrorKind::Other, "解包线程崩溃"));
+                }
+            }
+        }
+    }
+    
+    if first_error.is_some() {
+        errored.store(true, Ordering::Relaxed);
+    } else {
+        completed.store(total_files, Ordering::Relaxed);
+    }
+    
+    let _ = progress_handle.join();
+    
+    if let Some(e) = first_error {
+        return Err(e);
+    }
+    
+    println!("解包完成！提取了 {} 个文件", pak_info.file_info_library.len());
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Task {
+    path: PathBuf,
+    offset: usize,
+    size: usize,
+}
+
+fn normalize_jobs() -> usize {
+    thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1)
+}
+
+fn precreate_directories(output_dir: &Path, files: &[crate::pak::FileInfo]) -> io::Result<()> {
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
+    dirs.insert(output_dir.to_path_buf());
+    
+    for file_info in files {
+        let path = output_dir.join(&file_info.file_name);
+        if let Some(parent) = path.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    
+    for dir in dirs {
+        fs::create_dir_all(dir)?;
+    }
+    
+    Ok(())
+}
+
+fn build_tasks(
+    output_dir: &Path,
+    files: &[crate::pak::FileInfo],
+    header_size: usize,
+    data_len: usize
+) -> io::Result<Vec<Task>> {
+    let mut tasks = Vec::with_capacity(files.len());
+    let mut offset = header_size;
+    
+    for file_info in files {
+        let size = file_info.z_size as usize;
+        if offset + size > data_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("文件 {} 数据超出PAK文件边界", file_info.file_name)
             ));
         }
-        
-        // 读取文件数据
-        let file_data = &data[file_offset..file_offset + file_info.z_size as usize];
-        
-        // 创建输出文件路径
-        let output_file_path = output_dir.join(&file_info.file_name);
-        ensure_directory_exists(&output_file_path)?;
-        
-        // 写入文件
-        let mut output_file = File::create(&output_file_path)?;
-        output_file.write_all(file_data)?;
-        
-        file_offset += file_info.z_size as usize;
+        tasks.push(Task {
+            path: output_dir.join(&file_info.file_name),
+            offset,
+            size,
+        });
+        offset += size;
     }
     
-    println!("解包完成！提取了 {} 个文件", pak_info.file_info_library.len());
-    Ok(())
+    Ok(tasks)
 }
 
 /// 检测PAK文件是否加密

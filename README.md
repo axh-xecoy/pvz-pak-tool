@@ -52,7 +52,6 @@ pkt game.pak -c "ls" -c "find -filter *.xml"
 - `find -match <regex>` - 正则表达式搜索
 - `find -extract <dir>` - 搜索并提取文件到指定目录
 - `info` - 显示PAK文件信息
-- `pwd` - 显示当前路径
 - `help` - 显示帮助信息
 - `exit` - 退出程序
 

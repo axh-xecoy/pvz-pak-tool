@@ -147,14 +147,21 @@ pub fn pack_to_pak(input_dir: &Path, output_path: &Path) -> io::Result<()> {
     writer.write_all(&[PakInfo::INFO_END])?;
     
     // 写入文件数据
+    let total_files = files.len();
+    let mut last_percent = usize::MAX;
     for (index, (_, file_path)) in files.iter().enumerate() {
-        if index % 100 == 0 {
-            println!("正在打包: {}/{}", index + 1, files.len());
-        }
-        
         let file_data = fs::read(file_path)?;
         writer.write_all(&file_data)?;
+        
+        let done = index + 1;
+        let percent = (done.saturating_mul(100)) / total_files;
+        if percent != last_percent {
+            print!("\r正在打包: {}%", percent);
+            let _ = io::stdout().flush();
+            last_percent = percent;
+        }
     }
+    println!();
     
     // 刷新缓冲区
     writer.flush()?;

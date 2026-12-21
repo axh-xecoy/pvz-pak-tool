@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use colored::*;
 use regex::Regex;
 use crate::pak::{parse_pak_info, FileInfo, show_pak_info_simple};
-use crate::utils::{crypt_data, ensure_directory_exists};
+use crate::utils::crypt_data;
 
 /// 输出重定向目标
 enum OutputTarget {
@@ -664,7 +665,6 @@ pub fn run_repl(pak_path: &Path) -> io::Result<()> {
                 
                 let result: io::Result<()> = match command {
                     "exit" | "quit" | "q" => {
-                        println!("再见！");
                         break;
                     },
                     _ => {
@@ -1158,9 +1158,8 @@ fn detect_encryption(data: &[u8]) -> bool {
         return false;
     }
     
-    // 检查magic number（PC版本应该是0xBAC04AC0）
     let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    magic != 0xBAC04AC0
+    magic == 0x4D37BD37
 }
 
 /// 提取筛选的文件到指定目录
@@ -1212,6 +1211,8 @@ fn extract_filtered_files(
     fs::create_dir_all(extract_dir)?;
     
     // 提取文件
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(PathBuf::from(extract_dir));
     let mut file_offset = header_size;
     let mut extracted_count = 0;
     
@@ -1233,11 +1234,17 @@ fn extract_filtered_files(
             
             // 创建输出文件路径，保持相对路径
             let output_file_path = Path::new(extract_dir).join(&file_info.file_name);
-            ensure_directory_exists(&output_file_path)?;
+            if let Some(parent) = output_file_path.parent() {
+                let parent_buf = parent.to_path_buf();
+                if created_dirs.insert(parent_buf) {
+                    fs::create_dir_all(parent)?;
+                }
+            }
             
             // 写入文件
-            let mut output_file = File::create(&output_file_path)?;
-            output_file.write_all(file_data)?;
+            let output_file = File::create(&output_file_path)?;
+            let mut writer = BufWriter::new(output_file);
+            writer.write_all(file_data)?;
             
             extracted_count += 1;
         }
